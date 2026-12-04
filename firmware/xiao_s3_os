@@ -1,0 +1,755 @@
+// =========================================================================
+//  ESP32-S3 Field Terminal OS v5.1 (+0.96 OLED SSD1306)
+// =========================================================================
+#include <Arduino.h>
+#include <FS.h>
+#include <LittleFS.h>
+#include <SD.h>
+#include <SPI.h>
+#include <Wire.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <Update.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include "mbedtls/sha256.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+// ---------- OLED SSD1306 128x64 I2C ----------
+#define SCREEN_WIDTH  128
+#define SCREEN_HEIGHT 64
+#define OLED_ADDR     0x3C
+#define I2C_SDA       5
+#define I2C_SCL       6
+
+// ---------- microSD на XIAO ESP32S3 Sense ----------
+#define SD_SCK        7
+#define SD_MISO       8
+#define SD_MOSI       9
+#define SD_CS         21
+
+#define MAX_ARGS      10
+#define MAX_LINES     80
+#define MAX_VARS      24
+
+struct MiniCContext;
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+bool isOledReady = false;
+
+#define OLED_ROWS 8
+#define OLED_COLS 21
+String oledLines[OLED_ROWS];
+String oledCurrentLine = "";
+
+// ---------- Состояние ОС ----------
+String  inputBuffer     = "";
+bool    editorMode      = false;
+String  currentEditFile = "";
+String  editorContent   = "";
+String  currentDir      = "/user/c";
+fs::FS* activeFS        = nullptr;
+bool    isSdMounted     = false;
+
+bool    isAuthenticated = false;
+int     authStep        = 0;
+String  inputLogin      = "";
+String  currentUser     = "root";
+
+TaskHandle_t bgTaskHandle = NULL;
+String       bgTaskName   = "";
+volatile bool bgStopFlag  = false;
+
+String getArrItem(String* arr, int index)             { return *(arr + index); }
+void   setArrItem(String* arr, int index, String val) { *(arr + index) = val; }
+
+// =========================================================================
+// 1. TERMINAL: SERIAL + OLED MIRROR
+// =========================================================================
+void refreshOledScreen() {
+  if (!isOledReady) return;
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  for (int i = 0; i < OLED_ROWS - 1; i++) {
+    display.setCursor(0, i * 8);
+    display.print(getArrItem(oledLines, i));
+  }
+  display.setCursor(0, (OLED_ROWS - 1) * 8);
+  display.print(oledCurrentLine);
+  display.display();
+}
+
+void pushOledChar(char c) {
+  if (!isOledReady) return;
+  if (c == '\r') return;
+  if (c == '\n') {
+    for (int i = 0; i < OLED_ROWS - 2; i++) {
+      setArrItem(oledLines, i, getArrItem(oledLines, i + 1));
+    }
+    setArrItem(oledLines, OLED_ROWS - 2, oledCurrentLine);
+    oledCurrentLine = "";
+    return;
+  }
+  if ((uint8_t)c >= 32 && (uint8_t)c <= 126) {
+    oledCurrentLine += c;
+    if ((int)oledCurrentLine.length() >= OLED_COLS) {
+      pushOledChar('\n');
+    }
+  }
+}
+
+void termPrint(const String &text) {
+  Serial.print(text);
+  if (!isOledReady) return;
+  for (size_t i = 0; i < text.length(); i++) pushOledChar(text.charAt(i));
+  refreshOledScreen();
+}
+
+void termPrintln(const String &text = "") {
+  termPrint(text + "\n");
+}
+
+// =========================================================================
+// 2. ПУТИ, SHA-256, OTA, SD
+// =========================================================================
+String resolvePath(const String &rawPath) {
+  String p = rawPath; p.trim();
+  if (p == "" || p == "~") return "/user/c";
+  String fullPath = p.startsWith("/") ? p : (currentDir == "/" ? "/" + p : currentDir + "/" + p);
+  String parts[24]; int partCount = 0; int start = 0;
+  while (start <= (int)fullPath.length()) {
+    int slash = fullPath.indexOf('/', start); if (slash == -1) slash = fullPath.length();
+    String part = fullPath.substring(start, slash); start = slash + 1;
+    if (part == "" || part == ".") continue;
+    if (part == "..") { if (partCount > 0) partCount--; continue; }
+    if (partCount < 24) setArrItem(parts, partCount++, part);
+  }
+  String result = "/";
+  for (int i = 0; i < partCount; i++) { if (i > 0) result += "/"; result += getArrItem(parts, i); }
+  return result;
+}
+
+String sha256Hex(const String &input) {
+  uint8_t hash[32];
+  mbedtls_sha256_context ctx;
+  mbedtls_sha256_init(&ctx);
+  mbedtls_sha256_starts(&ctx, 0);
+  mbedtls_sha256_update(&ctx, (const unsigned char*)input.c_str(), input.length());
+  mbedtls_sha256_finish(&ctx, hash);
+  mbedtls_sha256_free(&ctx);
+
+  // ИСПРАВЛЕНО: формат через sprintf — независимо от Arduino String overloads
+  String hexStr = "";
+  hexStr.reserve(64);
+  char buf[3];
+  for (int i = 0; i < 32; i++) {
+    sprintf(buf, "%02x", (unsigned int)hash[i]);
+    hexStr += buf;
+  }
+  return hexStr;
+}
+
+void initDefaultUser() {
+  if (!LittleFS.exists("/bin/auth.cfg")) {
+    File f = LittleFS.open("/bin/auth.cfg", "w");
+    if (f) {
+      f.println("root");
+      f.println(sha256Hex("1234"));
+      f.close();
+    }
+  }
+}
+
+bool verifyCredentials(const String &login, const String &pass) {
+  if (!LittleFS.exists("/bin/auth.cfg")) return (login == "root" && pass == "1234");
+  File f = LittleFS.open("/bin/auth.cfg", "r");
+  if (!f) return false;
+  String savedUser = f.readStringUntil('\n');
+  String savedHash = f.readStringUntil('\n');
+  f.close();
+  savedUser.trim(); savedHash.trim();
+  return (login == savedUser && sha256Hex(pass) == savedHash);
+}
+
+bool performFirmwareUpdate(Stream &updateSource, size_t updateSize) {
+  termPrintln("[OTA] Update " + String(updateSize / 1024) + " KB...");
+  if (!Update.begin(updateSize)) {
+    termPrintln("[OTA ERR] No space.");
+    return false;
+  }
+  size_t written = Update.writeStream(updateSource);
+  if (written != updateSize) {
+    termPrintln("[OTA ERR] Written " + String(written) + "/" + String(updateSize));
+    return false;
+  }
+  if (!Update.end()) {
+    termPrintln("[OTA ERR] Update.end(): " + String(Update.getError()));
+    return false;
+  }
+  if (!Update.isFinished()) {
+    termPrintln("[OTA ERR] Incomplete.");
+    return false;
+  }
+  termPrintln("[OTA OK] Rebooting...");
+  delay(1500);
+  ESP.restart();
+  return true;
+}
+
+bool mountSdStorage(bool silent = false) {
+  if (isSdMounted) return true;
+  SPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+  if (!SD.begin(SD_CS, SPI, 4000000)) {
+    if (!silent) termPrintln("[SD ERR] Not found or locked.");
+    return false;
+  }
+  isSdMounted = true;
+  activeFS = &SD;
+  if (!activeFS->exists("/bin"))    activeFS->mkdir("/bin");
+  if (!activeFS->exists("/user"))   activeFS->mkdir("/user");
+  if (!activeFS->exists("/user/c")) activeFS->mkdir("/user/c");
+  if (!silent) termPrintln("[SD OK] Mounted. Active storage: SD.");
+  return true;
+}
+
+void checkSdBootUpdate() {
+  if (!mountSdStorage(true)) return;
+  if (!SD.exists("/update.bin")) return;
+
+  termPrintln("[BOOT] /update.bin found on SD!");
+  File fw = SD.open("/update.bin", "r");
+  if (!fw || fw.size() < 10000) { if (fw) fw.close(); termPrintln("[BOOT] Bad file, skip."); return; }
+  size_t sz = fw.size();
+  fw.close();
+
+  SD.rename("/update.bin", "/update.bak");
+  File fw2 = SD.open("/update.bak", "r");
+  // ИСПРАВЛЕНО: проверка на null
+  if (!fw2) { termPrintln("[BOOT] Reopen failed."); return; }
+  performFirmwareUpdate(fw2, sz);
+  fw2.close();
+}
+
+// =========================================================================
+// 3. WI-FI, СЕРВЕР, AI, OTA ПО ВОЗДУХУ
+// =========================================================================
+String urlEncode(const String &str) {
+  static const char hex[] = "0123456789ABCDEF";
+  String encoded; encoded.reserve(str.length() * 3 + 1);
+  for (size_t i = 0; i < str.length(); i++) {
+    unsigned char c = (unsigned char)str.charAt(i);
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') encoded += (char)c;
+    else { encoded += '%'; encoded += hex[(c >> 4) & 0xF]; encoded += hex[c & 0xF]; }
+  }
+  return encoded;
+}
+
+bool connectWiFi(const String &ssid, const String &pass) {
+  termPrint("[WIFI] " + ssid);
+  WiFi.mode(WIFI_STA); WiFi.disconnect(true); delay(100);
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  int tries = 0;
+  while (WiFi.status() != WL_CONNECTED && tries < 20) { delay(500); termPrint("."); tries++; }
+  termPrintln();
+  if (WiFi.status() == WL_CONNECTED) {
+    termPrintln("[WIFI OK] IP: " + WiFi.localIP().toString());
+    return true;
+  }
+  termPrintln("[WIFI ERR] Timeout.");
+  WiFi.mode(WIFI_OFF);
+  return false;
+}
+
+bool serviceWifiOn() {
+  if (WiFi.status() == WL_CONNECTED) return true;
+  if (!LittleFS.exists("/bin/wifi.cfg")) { termPrintln("[WIFI] wifi setup <ssid> <pass>"); return false; }
+  File f = LittleFS.open("/bin/wifi.cfg", "r");
+  String s = f.readStringUntil('\n'), p = f.readStringUntil('\n'); f.close();
+  s.trim(); p.trim();
+  if (s == "") { termPrintln("[WIFI] Empty profile."); return false; }
+  return connectWiFi(s, p);
+}
+
+void serviceWifiOff() {
+  WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
+  termPrintln("[WIFI] Stopped.");
+}
+
+String getServerUrl() {
+  if (!LittleFS.exists("/bin/srv.cfg")) return "";
+  File f = LittleFS.open("/bin/srv.cfg", "r");
+  String a = f.readStringUntil('\n'); f.close(); a.trim();
+  if (a == "") return "";
+  if (!a.startsWith("http://") && !a.startsWith("https://")) a = "http://" + a;
+  if (a.endsWith("/")) a.remove(a.length() - 1);
+  return a;
+}
+
+void serverOtaUpdate() {
+  String base = getServerUrl();
+  if (base == "" || WiFi.status() != WL_CONNECTED) { termPrintln("[OTA] Check wifi on & srv setup"); return; }
+  HTTPClient http;
+  http.setTimeout(20000);
+  http.useHTTP10(true);   // ИСПРАВЛЕНО: без chunked
+  if (http.begin(base + "/files/firmware.bin")) {
+    int code = http.GET();
+    int len = http.getSize();
+    if (code == 200 && len > 10000) {
+      WiFiClient* stream = http.getStreamPtr();
+      performFirmwareUpdate(*stream, (size_t)len);
+    } else {
+      termPrintln("[OTA ERR] HTTP " + String(code) + ", size " + String(len));
+    }
+    http.end();
+  } else {
+    termPrintln("[OTA ERR] Connect failed.");
+  }
+}
+
+void serverPushFile(const String &filename) {
+  String base = getServerUrl();
+  if (base == "" || WiFi.status() != WL_CONNECTED) { termPrintln("[SRV] Check wifi on & srv setup"); return; }
+  String path = resolvePath(filename);
+  if (!activeFS->exists(path)) { termPrintln("[SRV] File not found."); return; }
+  File f = activeFS->open(path, "r"); String body = f.readString(); f.close();
+  String cleanName = path.substring(path.lastIndexOf('/') + 1);
+  HTTPClient http; http.setTimeout(10000);
+  if (http.begin(base + "/files/" + urlEncode(cleanName))) {
+    int code = http.POST(body);
+    termPrintln(code == 200 ? "[PUSH OK] " + cleanName : "[PUSH ERR] " + String(code));
+    http.end();
+  }
+}
+
+void serverPullFile(const String &filename) {
+  String base = getServerUrl();
+  if (base == "" || WiFi.status() != WL_CONNECTED) { termPrintln("[SRV] Check wifi on & srv setup"); return; }
+  HTTPClient http; http.setTimeout(10000); http.useHTTP10(true);
+  if (http.begin(base + "/files/" + urlEncode(filename))) {
+    if (http.GET() == 200) {
+      File f = activeFS->open(resolvePath(filename), "w");
+      if (f) { f.print(http.getString()); f.close(); termPrintln("[PULL OK] Saved."); }
+      else   termPrintln("[PULL ERR] Can't write local.");
+    } else termPrintln("[PULL ERR] Not found.");
+    http.end();
+  }
+}
+
+void askTextAI(const String &prompt) {
+  if (WiFi.status() != WL_CONNECTED) { termPrintln("[ERR] Run: wifi on"); return; }
+  if (prompt.length() == 0) { termPrintln("Usage: ai <question>"); return; }
+  termPrintln("[AI] Thinking...");
+  String q = "Answer briefly in English or translit, no markdown: " + prompt;
+  // ИСПРАВЛЕНО: полный URL со схемой и правильным хостом
+  String url = "https://text.pollinations.ai/" + urlEncode(q);
+  WiFiClientSecure client; client.setInsecure(); client.setTimeout(20);
+  HTTPClient http; http.setTimeout(20000); http.useHTTP10(true);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  if (http.begin(client, url)) {
+    int code = http.GET();
+    if (code == 200) termPrintln("\n[AI]:\n" + http.getString() + "\n");
+    else             termPrintln("[AI ERR] HTTP " + String(code));
+    http.end();
+  }
+}
+
+// =========================================================================
+// 4. MINI-C ENGINE + BACKGROUND TASK
+// =========================================================================
+struct CVar { String name; long value; };
+struct MiniCContext { CVar vars[MAX_VARS]; int varCount = 0; bool isBackground = false; };
+MiniCContext mainCContext;
+
+void clearContextVars(MiniCContext &ctx) {
+  for (int i = 0; i < ctx.varCount; i++) (ctx.vars + i)->name = "";
+  ctx.varCount = 0;
+}
+
+void setContextVar(MiniCContext &ctx, const String &nIn, long val) {
+  String n = nIn; n.trim();
+  if (n.length() == 0) return;
+  for (int i = 0; i < ctx.varCount; i++)
+    if ((ctx.vars + i)->name == n) { (ctx.vars + i)->value = val; return; }
+  if (ctx.varCount < MAX_VARS) {
+    (ctx.vars + ctx.varCount)->name  = n;
+    (ctx.vars + ctx.varCount)->value = val;
+    ctx.varCount++;
+  }
+}
+
+long getContextVar(MiniCContext &ctx, const String &tIn) {
+  String t = tIn; t.trim();
+  if (t.length() == 0) return 0;
+  unsigned char fc = (unsigned char)t.charAt(0);
+  if (isDigit(fc) || (fc == '-' && t.length() > 1)) return t.toInt();
+  for (int i = 0; i < ctx.varCount; i++)
+    if ((ctx.vars + i)->name == t) return (ctx.vars + i)->value;
+  return 0;
+}
+
+long evalContextExpr(MiniCContext &ctx, const String &eIn) {
+  String e = eIn; e.trim();
+  // ИСПРАВЛЕНО: восстановлен символ '*'
+  char ops[] = {'+', '-', '*', '/', '%'};
+  for (char op : ops) {
+    int idx = e.indexOf(op, 1);
+    if (idx != -1) {
+      long l = getContextVar(ctx, e.substring(0, idx));
+      long r = getContextVar(ctx, e.substring(idx + 1));
+      if (op == '+') return l + r;
+      if (op == '-') return l - r;
+      if (op == '*') return l * r;
+      if (op == '/') return r != 0 ? l / r : 0;
+      if (op == '%') return r != 0 ? l % r : 0;
+    }
+  }
+  return getContextVar(ctx, e);
+}
+
+void runMiniC(const String &code, MiniCContext &ctx) {
+  clearContextVars(ctx);
+  int pos = 0;
+  while (pos < (int)code.length()) {
+    if (ctx.isBackground && bgStopFlag) break;
+    int next = code.indexOf('\n', pos); if (next == -1) next = code.length();
+    String line = code.substring(pos, next); pos = next + 1; line.trim();
+    if (line.endsWith(";")) line.remove(line.length() - 1);
+    if (line == "" || line.startsWith("//") || line == "{" || line == "}" ||
+        line.startsWith("int main")) continue;
+
+    if (line == "wifi_on()")  { serviceWifiOn();  continue; }
+    if (line == "wifi_off()") { serviceWifiOff(); continue; }
+
+    if (line.startsWith("print(") && line.endsWith(")")) {
+      String arg = line.substring(6, line.length() - 1); arg.trim();
+      String pfx = ctx.isBackground ? "[BG] " : "> ";
+      // ИСПРАВЛЕНО: восстановлены кавычки
+      if (arg.length() >= 2 && arg.startsWith("\"") && arg.endsWith("\""))
+        termPrintln(pfx + arg.substring(1, arg.length() - 1));
+      else
+        termPrintln(pfx + String(evalContextExpr(ctx, arg)));
+      continue;
+    }
+    if (line.startsWith("delay_ms(") && line.endsWith(")")) {
+      long ms = getContextVar(ctx, line.substring(9, line.length() - 1));
+      for (long t = 0; t < ms; t += 50) { if (ctx.isBackground && bgStopFlag) break; delay(50); }
+      continue;
+    }
+    if (line.startsWith("int ")) line = line.substring(4);
+    int eq = line.indexOf('=');
+    if (eq != -1) setContextVar(ctx, line.substring(0, eq), evalContextExpr(ctx, line.substring(eq + 1)));
+  }
+  clearContextVars(ctx);
+  if (!ctx.isBackground) termPrintln("[Mini-C] Done.");
+}
+
+void backgroundScriptTask(void* parameter) {
+  String* scriptPtr = (String*)parameter;
+  String scriptCopy = *scriptPtr;          // ИСПРАВЛЕНО: разыменование
+  delete scriptPtr;
+
+  MiniCContext* bgCtx = new MiniCContext(); // ИСПРАВЛЕНО: указатель
+  bgCtx->isBackground = true;
+  runMiniC(scriptCopy, *bgCtx);
+  delete bgCtx;
+
+  termPrintln("[BG] Finished: " + bgTaskName);
+  bgTaskName   = "";
+  bgTaskHandle = NULL;
+  bgStopFlag   = false;
+  vTaskDelete(NULL);
+}
+
+// =========================================================================
+// 5. INFO, PS, FILES, COMMANDS
+// =========================================================================
+void showSystemInfo() {
+  termPrintln("--- SYS INFO v5.1 ---");
+  termPrintln("CPU: " + String(ESP.getChipModel()) + " @" + String(ESP.getCpuFreqMHz()) + "MHz");
+  termPrintln("SRAM: " + String(ESP.getFreeHeap() / 1024) + "KB | PSRAM: " + String(ESP.getFreePsram() / 1024) + "KB");
+  termPrintln("FS: " + String(isSdMounted ? "SD Card" : "LittleFS") + " | OLED: " + String(isOledReady ? "ON" : "OFF"));
+}
+
+void showProcessManager() {
+  termPrintln("PID | NAME        | STATE");
+  termPrintln("0   | kernel      | RUN (" + String(millis() / 1000) + "s)");
+  termPrintln("1   | wifi        | " + String(WiFi.status() == WL_CONNECTED ? "RUN" : "STOP"));
+  termPrintln("2   | sd_storage  | " + String(isSdMounted ? "MOUNT" : "UNMOUNT"));
+  termPrintln("3   | bg_script   | " + String(bgTaskHandle != NULL ? "RUN (" + bgTaskName + ")" : "STOP"));
+}
+
+void listDirectory(const String &dirPath) {
+  File root = activeFS->open(dirPath);
+  if (!root || !root.isDirectory()) { termPrintln("[ERR] No dir: " + dirPath); return; }
+  termPrintln("Dir " + dirPath + ":");
+  File file = root.openNextFile();
+  while (file) {
+    String name = String(file.name()); int sl = name.lastIndexOf('/');
+    if (sl != -1) name = name.substring(sl + 1);
+    termPrintln(file.isDirectory() ? " [D] " + name : " [F] " + name + " (" + String(file.size()) + "B)");
+    file = root.openNextFile();
+  }
+}
+
+void executeCommand(const String &cmdLine) {
+  String line = cmdLine; line.trim(); if (line.length() == 0) return;
+  String argv[MAX_ARGS]; int argc = 0, startIdx = 0;
+  while (argc < MAX_ARGS) {
+    int sp = line.indexOf(' ', startIdx);
+    if (sp == -1) { setArrItem(argv, argc++, line.substring(startIdx)); break; }
+    setArrItem(argv, argc++, line.substring(startIdx, sp));
+    startIdx = sp + 1;
+    while (startIdx < (int)line.length() && line.charAt(startIdx) == ' ') startIdx++;
+  }
+  String cmd  = getArrItem(argv, 0);
+  String arg1 = argc > 1 ? getArrItem(argv, 1) : "";
+  String arg2 = argc > 2 ? getArrItem(argv, 2) : "";
+  String arg3 = argc > 3 ? getArrItem(argv, 3) : "";
+
+  if (cmd == "help") {
+    termPrintln("SYS: info, ps, kill, lock, passwd, reboot, clear");
+    termPrintln("OTA/SD: sd mount|unmount, ota sd|server");
+    termPrintln("NET: wifi setup/on/off, srv setup, push, pull, ai");
+    termPrintln("FS: ls, cd, mkdir, write, cat, rm, run, bg");
+  }
+  else if (cmd == "info")   { showSystemInfo(); }
+  else if (cmd == "ps")     { showProcessManager(); }
+  else if (cmd == "reboot") { ESP.restart(); }
+  else if (cmd == "lock") {
+    isAuthenticated = false; authStep = 0;
+    termPrintln("\n[LOCKED]");
+    termPrint("Login: ");
+  }
+  else if (cmd == "passwd") {
+    if (arg1 == "") { termPrintln("Usage: passwd <new_pass>"); return; }
+    File f = LittleFS.open("/bin/auth.cfg", "w");
+    if (f) { f.println(currentUser); f.println(sha256Hex(arg1)); f.close(); termPrintln("[OK] Password updated."); }
+  }
+  else if (cmd == "sd") {
+    if (arg1 == "mount")        mountSdStorage(false);
+    else if (arg1 == "unmount") {
+      if (isSdMounted) {
+        SD.end();
+        isSdMounted = false;
+        activeFS = &LittleFS;
+        currentDir = "/user/c";
+        termPrintln("[SD] Unmounted -> LittleFS.");
+      }
+    } else termPrintln("Usage: sd mount | sd unmount");
+  }
+  else if (cmd == "ota") {
+    if (arg1 == "sd") {
+      if (!isSdMounted && !mountSdStorage(false)) return;
+      if (!SD.exists("/update.bin")) { termPrintln("[OTA] /update.bin not found."); return; }
+      File fw = SD.open("/update.bin", "r");
+      if (!fw) { termPrintln("[OTA] Open failed."); return; }
+      performFirmwareUpdate(fw, fw.size());
+    } else if (arg1 == "server") {
+      serverOtaUpdate();
+    } else termPrintln("Usage: ota sd | ota server");
+  }
+  else if (cmd == "kill") {
+    if (arg1 == "1" || arg1 == "wifi") serviceWifiOff();
+    else if (arg1 == "2" || arg1 == "sd") {
+      if (isSdMounted) { SD.end(); isSdMounted = false; activeFS = &LittleFS; termPrintln("[KILL] SD unmounted."); }
+    }
+    else if (arg1 == "3" || arg1 == "bg") {
+      if (bgTaskHandle != NULL) { bgStopFlag = true; termPrintln("[KILL] Stopping bg..."); }
+      else termPrintln("[KILL] No bg task.");
+    }
+    else termPrintln("Usage: kill <1|wifi | 2|sd | 3|bg>");
+  }
+  else if (cmd == "wifi") {
+    if (arg1 == "setup") {
+      if (arg2 == "") { termPrintln("Usage: wifi setup <ssid> <pass>"); return; }
+      File f = LittleFS.open("/bin/wifi.cfg", "w");
+      if (f) { f.println(arg2); f.println(arg3); f.close(); }
+      connectWiFi(arg2, arg3);
+    } else if (arg1 == "on")  serviceWifiOn();
+    else if (arg1 == "off")   serviceWifiOff();
+    else termPrintln("Usage: wifi setup <ssid> <pass> | on | off");
+  }
+  else if (cmd == "srv") {
+    if (arg1 == "setup") {
+      if (arg2 == "") { termPrintln("Usage: srv setup <ip[:port]>"); return; }
+      File f = LittleFS.open("/bin/srv.cfg", "w");
+      if (f) { f.println(arg2); f.close(); termPrintln("[OK] Server: " + arg2); }
+    } else termPrintln("Usage: srv setup <ip[:port]>");
+  }
+  else if (cmd == "push") { if (arg1 != "") serverPushFile(arg1); else termPrintln("Usage: push <file>"); }
+  else if (cmd == "pull") { if (arg1 != "") serverPullFile(arg1); else termPrintln("Usage: pull <file>"); }
+  else if (cmd == "ai")   {
+    int sp = line.indexOf(' ');
+    if (sp != -1) askTextAI(line.substring(sp + 1));
+    else          termPrintln("Usage: ai <question>");
+  }
+  else if (cmd == "cd") {
+    String t = resolvePath(arg1);
+    File d = activeFS->open(t);
+    if (d && d.isDirectory()) { currentDir = t; d.close(); }
+    else termPrintln("[ERR] No dir: " + t);
+  }
+  else if (cmd == "ls") { listDirectory(arg1 == "" ? currentDir : resolvePath(arg1)); }
+  else if (cmd == "mkdir") {
+    if (arg1 == "") { termPrintln("Usage: mkdir <name>"); return; }
+    String t = resolvePath(arg1);
+    termPrintln(activeFS->mkdir(t) ? "[OK] " + t : "[ERR] Cannot create.");
+  }
+  else if (cmd == "write") {
+    if (arg1 == "") { termPrintln("Usage: write <file>"); return; }
+    currentEditFile = resolvePath(arg1);
+    editorContent = "";
+    editorMode = true;
+    termPrintln("--- Write " + currentEditFile + " (EOF to save) ---");
+  }
+  else if (cmd == "cat") {
+    String p = resolvePath(arg1);
+    if (activeFS->exists(p)) {
+      File f = activeFS->open(p, "r");
+      termPrintln("\n--- " + p + " ---");
+      while (f.available()) Serial.write(f.read());
+      termPrintln("\n-------------------");
+      f.close();
+    } else termPrintln("File not found: " + p);
+  }
+  else if (cmd == "run") {
+    if (arg1 == "") { termPrintln("Usage: run <file.c>"); return; }
+    String p = resolvePath(arg1);
+    File f = activeFS->open(p, "r");
+    if (f && !f.isDirectory()) {
+      String c = f.readString(); f.close();
+      mainCContext.isBackground = false;
+      runMiniC(c, mainCContext);
+    } else termPrintln("File not found: " + p);
+  }
+  else if (cmd == "bg") {
+    if (arg1 == "") { termPrintln("Usage: bg <file.c>"); return; }
+    if (bgTaskHandle != NULL) { termPrintln("[BG] Already running: " + bgTaskName); return; }
+    String p = resolvePath(arg1);
+    File f = activeFS->open(p, "r");
+    if (f && !f.isDirectory()) {
+      String* codePtr = new String(f.readString()); f.close();
+      bgTaskName = arg1; bgStopFlag = false;
+      BaseType_t ok = xTaskCreate(backgroundScriptTask, "BG_MiniC", 12288, codePtr, 1, &bgTaskHandle);
+      if (ok != pdPASS) {
+        delete codePtr;
+        bgTaskName = ""; bgTaskHandle = NULL;
+        termPrintln("[BG] Task creation failed.");
+      } else termPrintln("[BG] Started: " + bgTaskName);
+    } else {
+      if (f) f.close();
+      termPrintln("File not found: " + p);
+    }
+  }
+  else if (cmd == "rm") {
+    if (arg1 == "") { termPrintln("Usage: rm <file>"); return; }
+    String p = resolvePath(arg1);
+    termPrintln(activeFS->remove(p) ? "[OK] Deleted: " + p : "[ERR] Cannot delete: " + p);
+  }
+  else if (cmd == "clear") {
+    for (int i = 0; i < OLED_ROWS; i++) setArrItem(oledLines, i, "");
+    oledCurrentLine = "";
+    refreshOledScreen();
+    for (int i = 0; i < 20; i++) Serial.println();
+  }
+  else termPrintln("Unknown cmd: " + cmd);
+}
+
+// =========================================================================
+// 6. SETUP / LOOP
+// =========================================================================
+void setup() {
+  Serial.begin(115200);
+  delay(1200);
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+  if (display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
+    isOledReady = true;
+    display.clearDisplay();
+    display.display();
+  }
+
+  termPrintln("=====================");
+  termPrintln("XIAO S3 OS v5.1");
+  termPrintln("OLED + Auth + SD/OTA");
+  termPrintln("=====================");
+
+  LittleFS.begin(true);
+  activeFS = &LittleFS;
+  if (!LittleFS.exists("/bin"))    LittleFS.mkdir("/bin");
+  if (!LittleFS.exists("/user"))   LittleFS.mkdir("/user");
+  if (!LittleFS.exists("/user/c")) LittleFS.mkdir("/user/c");
+  initDefaultUser();
+  checkSdBootUpdate();
+
+  termPrintln("Default: root / 1234");
+  termPrint("Login: ");
+}
+
+void loop() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (inputBuffer.length() > 0 || editorMode) {
+        // ИСПРАВЛЕНО: termPrintln() для всех — OLED тоже обновляется
+        termPrintln();
+
+        if (!isAuthenticated) {
+          if (authStep == 0) {
+            inputLogin = inputBuffer; inputLogin.trim();
+            authStep = 1;
+            termPrint("Password: ");
+          } else if (authStep == 1) {
+            String pass = inputBuffer; pass.trim();
+            if (verifyCredentials(inputLogin, pass)) {
+              isAuthenticated = true;
+              authStep = 2;
+              currentUser = inputLogin;
+              termPrintln("[AUTH OK] Welcome, " + currentUser + "!");
+              showSystemInfo();
+              termPrint(currentUser + "@s3:" + currentDir + "# ");
+            } else {
+              termPrintln("[AUTH ERR] Access denied!");
+              authStep = 0;
+              termPrint("Login: ");
+            }
+          }
+        } else if (editorMode) {
+          if (inputBuffer == "EOF") {
+            File f = activeFS->open(currentEditFile, "w");
+            if (f) { f.print(editorContent); f.close(); termPrintln("[OK] Saved."); }
+            else   termPrintln("[ERR] Cannot open for write.");
+            editorMode = false; editorContent = "";
+            termPrint(currentUser + "@s3:" + currentDir + "# ");
+          } else editorContent += inputBuffer + "\n";
+        } else {
+          executeCommand(inputBuffer);
+          if (isAuthenticated && !editorMode) termPrint(currentUser + "@s3:" + currentDir + "# ");
+        }
+        inputBuffer = "";
+      }
+    } else if (c == '\b' || c == 127) {
+      // ИСПРАВЛЕНО: работает одинаково для всех состояний (включая пароль)
+      if (inputBuffer.length() > 0) {
+        inputBuffer.remove(inputBuffer.length() - 1);
+        Serial.print("\b \b");
+        if (isOledReady && oledCurrentLine.length() > 0) {
+          oledCurrentLine.remove(oledCurrentLine.length() - 1);
+          refreshOledScreen();
+        }
+      }
+    } else {
+      inputBuffer += c;
+      if (!isAuthenticated && authStep == 1) {
+        termPrint("*");      // маска пароля (и в Serial, и на OLED)
+      } else {
+        termPrint(String(c));
+      }
+    }
+  }
+  delay(5);
+}
