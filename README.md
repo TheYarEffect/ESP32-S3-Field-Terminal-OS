@@ -48,6 +48,7 @@ Code for experiments with ESP32-S3 . A UNIX-like system without a graphical inte
 ## Структура репозитория
 
 * `/firmware/xiao_s3_os_v5_1/` — исходный код прошивки для XIAO ESP32-S3 Sense.
+* `/firmware/esp32_classic_lite` — исходный код прошивки для ESP32 ch340c.
 * `/server/` — Python-сервер для хранения файлов, OTA-обновлений и проксирования запросов к ИИ.
 
 ## Авторство (Credits)
