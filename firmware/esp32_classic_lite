@@ -1,0 +1,462 @@
+// =========================================================================
+//  ESP32 Field Terminal OS — Classic Lite Edition (CH340C / DevKit)
+//  [UNIX-like Shell + LittleFS + Mini-C Interpreter + Basic WiFi]
+// =========================================================================
+#include <Arduino.h>
+#include <FS.h>
+#include <LittleFS.h>
+#include <WiFi.h>
+#include "esp_bt.h"
+
+#define MAX_ARGS  10
+#define MAX_LINES 80
+#define MAX_VARS  24
+
+String  inputBuffer     = "";
+bool    editorMode      = false;
+String  currentEditFile = "";
+String  editorContent   = "";
+String  currentDir      = "/user/c";
+fs::FS* activeFS        = nullptr;
+
+void termPrint  (const String &text)      { Serial.print(text);   }
+void termPrintln(const String &text = "") { Serial.println(text); }
+
+String getArrItem(String* arr, int index)             { return *(arr + index); }
+void   setArrItem(String* arr, int index, String val) { *(arr + index) = val; }
+
+// =========================================================================
+// 1. РАЗРЕШЕНИЕ ПУТЕЙ
+// =========================================================================
+String resolvePath(const String &rawPath) {
+  String p = rawPath; p.trim();
+  if (p == "" || p == "~") return "/user/c";
+  String fullPath = p.startsWith("/") ? p : (currentDir == "/" ? "/" + p : currentDir + "/" + p);
+  String parts[24]; int partCount = 0; int start = 0;
+  while (start <= (int)fullPath.length()) {
+    int slash = fullPath.indexOf('/', start); if (slash == -1) slash = fullPath.length();
+    String part = fullPath.substring(start, slash); start = slash + 1;
+    if (part == "" || part == ".") continue;
+    if (part == "..") { if (partCount > 0) partCount--; continue; }
+    if (partCount < 24) setArrItem(parts, partCount++, part);
+  }
+  String result = "/";
+  for (int i = 0; i < partCount; i++) { if (i > 0) result += "/"; result += getArrItem(parts, i); }
+  return result;
+}
+
+// =========================================================================
+// 2. СЛУЖБА WI-FI
+// =========================================================================
+bool connectWiFi(const String &ssid, const String &pass) {
+  termPrint("[WIFI] Подключение к '" + ssid + "'");
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(true);
+  delay(100);
+  WiFi.begin(ssid.c_str(), pass.c_str());
+
+  int tries = 0;
+  while (WiFi.status() != WL_CONNECTED && tries < 20) {
+    delay(500); termPrint("."); tries++;
+  }
+  termPrintln();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    termPrintln("[WIFI OK] IP: " + WiFi.localIP().toString() +
+                " | RSSI: " + String(WiFi.RSSI()) + " dBm");
+    return true;
+  }
+  termPrintln("[WIFI ОШИБКА] Таймаут подключения.");
+  WiFi.mode(WIFI_OFF);
+  return false;
+}
+
+bool serviceWifiOn() {
+  if (WiFi.status() == WL_CONNECTED) return true;
+  if (!LittleFS.exists("/bin/wifi.cfg")) {
+    termPrintln("[WIFI] Профиль не задан. Введите: wifi setup <ssid> <pass>");
+    return false;
+  }
+  File f = LittleFS.open("/bin/wifi.cfg", "r");
+  if (!f) return false;
+  String s = f.readStringUntil('\n'), p = f.readStringUntil('\n');
+  f.close();
+  s.trim(); p.trim();
+  if (s == "") { termPrintln("[WIFI] Пустой профиль."); return false; }
+  return connectWiFi(s, p);
+}
+
+void serviceWifiOff() {
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  termPrintln("[WIFI] Выключен. Свободная RAM: " + String(ESP.getFreeHeap() / 1024) + " КБ");
+}
+
+void scanWiFiNetworks() {
+  bool wasOff = (WiFi.getMode() == WIFI_OFF);
+  termPrintln("[RF 2.4GHz] Сканирование сетей...");
+  WiFi.mode(WIFI_STA); delay(150);
+  int n = WiFi.scanNetworks();
+  if (n <= 0) termPrintln("  Сетей не найдено.");
+  else {
+    for (int i = 0; i < n; ++i) {
+      termPrintln("  " + String(i + 1) + ". " + WiFi.SSID(i) +
+                  " [Канал " + String(WiFi.channel(i)) + ", " +
+                  String(WiFi.RSSI(i)) + " dBm]");
+    }
+  }
+  WiFi.scanDelete();
+  if (wasOff) WiFi.mode(WIFI_OFF);
+}
+
+// =========================================================================
+// 3. MINI-C ENGINE (ИНТЕРПРЕТАТОР C)
+// =========================================================================
+struct CVar { String name; long value; };
+CVar vars[MAX_VARS];
+int  varCount = 0;
+
+void clearVars() {
+  for (int i = 0; i < varCount; i++) (vars + i)->name = "";
+  varCount = 0;
+}
+
+void setVar(const String &nIn, long val) {
+  String n = nIn; n.trim();
+  if (n.length() == 0) return;
+  for (int i = 0; i < varCount; i++) {
+    if ((vars + i)->name == n) { (vars + i)->value = val; return; }
+  }
+  if (varCount < MAX_VARS) {
+    (vars + varCount)->name  = n;
+    (vars + varCount)->value = val;
+    varCount++;
+  }
+}
+
+long getVar(const String &tIn) {
+  String t = tIn; t.trim(); if (t.length() == 0) return 0;
+  unsigned char fc = (unsigned char)t.charAt(0);
+  if (isDigit(fc) || (fc == '-' && t.length() > 1)) return t.toInt();
+  if (t.startsWith("analog_read(") && t.endsWith(")")) {
+    return analogRead((uint8_t)getVar(t.substring(12, t.length() - 1)));
+  }
+  for (int i = 0; i < varCount; i++) {
+    if ((vars + i)->name == t) return (vars + i)->value;
+  }
+  return 0;
+}
+
+long evalExpr(const String &eIn) {
+  String e = eIn; e.trim();
+  char ops[] = {'+', '-', '*', '/', '%'};
+  for (char op : ops) {
+    int idx = e.indexOf(op, 1);
+    if (idx != -1) {
+      long l = getVar(e.substring(0, idx));
+      long r = getVar(e.substring(idx + 1));
+      if (op == '+') return l + r;
+      if (op == '-') return l - r;
+      if (op == '*') return l * r;
+      if (op == '/') return r != 0 ? l / r : 0;
+      if (op == '%') return r != 0 ? l % r : 0;
+    }
+  }
+  return getVar(e);
+}
+
+bool evalCond(const String &cIn) {
+  String c = cIn; c.trim();
+  String operators[] = {"==", "!=", "<=", ">=", "<", ">"};
+  for (const String &op : operators) {
+    int idx = c.indexOf(op);
+    if (idx != -1) {
+      long l = evalExpr(c.substring(0, idx));
+      long r = evalExpr(c.substring(idx + op.length()));
+      if (op == "==") return l == r;
+      if (op == "!=") return l != r;
+      if (op == "<=") return l <= r;
+      if (op == ">=") return l >= r;
+      if (op == "<")  return l <  r;
+      if (op == ">")  return l >  r;
+    }
+  }
+  return evalExpr(c) != 0;
+}
+
+void runMiniC(const String &code) {
+  clearVars();
+  termPrintln("[Mini-C] Выполнение...");
+  unsigned long startMs = millis();
+
+  String lines[MAX_LINES];
+  int lineCount = 0;
+  int pos = 0;
+  while (pos < (int)code.length() && lineCount < MAX_LINES) {
+    int next = code.indexOf('\n', pos);
+    if (next == -1) next = code.length();
+    String l = code.substring(pos, next); l.trim();
+    if (l.length() > 0 && !l.startsWith("//")) setArrItem(lines, lineCount++, l);
+    pos = next + 1;
+  }
+
+  int loopStartLine = -1;
+  bool skipBlock = false;
+
+  for (int pc = 0; pc < lineCount; pc++) {
+    String line = getArrItem(lines, pc);
+    if (line.endsWith(";")) line.remove(line.length() - 1);
+    line.trim();
+    if (line == "" || line == "{" || line.startsWith("int main") || line.startsWith("void main")) continue;
+    if (skipBlock) { if (line == "}") skipBlock = false; continue; }
+    if (line == "}") { if (loopStartLine != -1) pc = loopStartLine - 1; continue; }
+
+    if (line.startsWith("while")) {
+      int p1 = line.indexOf('('), p2 = line.lastIndexOf(')');
+      if (p1 != -1 && p2 > p1) {
+        if (evalCond(line.substring(p1 + 1, p2))) loopStartLine = pc;
+        else { loopStartLine = -1; skipBlock = true; }
+      }
+      continue;
+    }
+    if (line.startsWith("if")) {
+      int p1 = line.indexOf('('), p2 = line.lastIndexOf(')');
+      if (p1 != -1 && p2 > p1 && !evalCond(line.substring(p1 + 1, p2))) skipBlock = true;
+      continue;
+    }
+
+    if (line == "wifi_on()")  { serviceWifiOn();  continue; }
+    if (line == "wifi_off()") { serviceWifiOff(); continue; }
+
+    if (line.startsWith("pin_mode(") && line.endsWith(")")) {
+      String args = line.substring(9, line.length() - 1); int comma = args.indexOf(',');
+      if (comma != -1) pinMode((uint8_t)getVar(args.substring(0, comma)),
+                               (uint8_t)getVar(args.substring(comma + 1)));
+      continue;
+    }
+    if (line.startsWith("digital_write(") && line.endsWith(")")) {
+      String args = line.substring(14, line.length() - 1); int comma = args.indexOf(',');
+      if (comma != -1) digitalWrite((uint8_t)getVar(args.substring(0, comma)),
+                                    (uint8_t)getVar(args.substring(comma + 1)));
+      continue;
+    }
+    if (line.startsWith("print(") && line.endsWith(")")) {
+      String arg = line.substring(6, line.length() - 1); arg.trim();
+      if (arg.length() >= 2 && arg.startsWith("\"") && arg.endsWith("\"")) {
+        termPrintln("  > " + arg.substring(1, arg.length() - 1));
+      } else {
+        termPrintln("  > " + String(evalExpr(arg)));
+      }
+      continue;
+    }
+    if (line.startsWith("delay_ms(") && line.endsWith(")")) {
+      delay(getVar(line.substring(9, line.length() - 1)));
+      continue;
+    }
+    if (line.startsWith("int ")) line = line.substring(4);
+    int eq = line.indexOf('=');
+    if (eq != -1) setVar(line.substring(0, eq), evalExpr(line.substring(eq + 1)));
+  }
+
+  clearVars();
+  termPrintln("[Mini-C] Выполнено за " + String(millis() - startMs) + " мс.");
+}
+
+// =========================================================================
+// 4. ФАЙЛОВЫЙ МЕНЕДЖЕР И КОМАНДНАЯ ОБОЛОЧКА
+// =========================================================================
+void listDirectory(const String &dirPath) {
+  File root = activeFS->open(dirPath);
+  if (!root || !root.isDirectory()) { termPrintln("[Ошибка] Каталог не найден: " + dirPath); return; }
+  termPrintln("\nСодержимое " + dirPath + ":");
+  if (dirPath != "/") termPrintln("  [DIR]  ..");
+  File file = root.openNextFile();
+  while (file) {
+    String name = String(file.name()); int sl = name.lastIndexOf('/');
+    if (sl != -1) name = name.substring(sl + 1);
+    if (file.isDirectory()) termPrintln("  [DIR]  " + name);
+    else termPrintln("  [FILE] " + name + "\t(" + String(file.size()) + " байт)");
+    file = root.openNextFile();
+  }
+}
+
+void executeCommand(const String &cmdLine) {
+  String line = cmdLine; line.trim(); if (line.length() == 0) return;
+  String argv[MAX_ARGS]; int argc = 0, startIdx = 0;
+  while (argc < MAX_ARGS) {
+    int sp = line.indexOf(' ', startIdx);
+    if (sp == -1) { setArrItem(argv, argc++, line.substring(startIdx)); break; }
+    setArrItem(argv, argc++, line.substring(startIdx, sp)); startIdx = sp + 1;
+    while (startIdx < (int)line.length() && line.charAt(startIdx) == ' ') startIdx++;
+  }
+  String cmd  = getArrItem(argv, 0);
+  String arg1 = argc > 1 ? getArrItem(argv, 1) : "";
+  String arg2 = argc > 2 ? getArrItem(argv, 2) : "";
+  String arg3 = argc > 3 ? getArrItem(argv, 3) : "";
+
+  if (cmd == "help") {
+    termPrintln("\n--- Файлы и Директории ---");
+    termPrintln("ls [путь]                - Список файлов и папок");
+    termPrintln("cd [путь]                - Перейти в папку (cd .., cd /, cd ~)");
+    termPrintln("pwd                      - Показать текущий путь");
+    termPrintln("mkdir <имя>              - Создать папку");
+    termPrintln("rmdir <имя>              - Удалить пустую папку");
+    termPrintln("write <файл>             - Создать/перезаписать файл (EOF — сохранить)");
+    termPrintln("cat <файл>               - Прочитать файл");
+    termPrintln("rm <файл>                - Удалить файл");
+    termPrintln("\n--- Интерпретатор Mini-C и Система ---");
+    termPrintln("run <файл.c>             - Запустить программу на C");
+    termPrintln("wifi setup <ssid> <pass> - Сохранить профиль Wi-Fi");
+    termPrintln("wifi on / off / scan     - Управление модулем Wi-Fi");
+    termPrintln("info / reboot / clear    - Память чипа, перезагрузка, очистка");
+  }
+  else if (cmd == "info") {
+    termPrintln("\n[ESP32 Classic Lite]");
+    termPrintln("Чип: " + String(ESP.getChipModel()) + " (" + String(ESP.getCpuFreqMHz()) + " МГц)");
+    termPrintln("Свободная RAM: " + String(ESP.getFreeHeap() / 1024) + " КБ");
+    termPrintln("Диск LittleFS: " + String(LittleFS.usedBytes() / 1024) +
+                " / " + String(LittleFS.totalBytes() / 1024) + " КБ");
+  }
+  else if (cmd == "pwd")    { termPrintln(currentDir); }
+  else if (cmd == "reboot") { ESP.restart(); }
+  else if (cmd == "clear")  { for (int i = 0; i < 30; i++) termPrintln(); }
+  else if (cmd == "wifi") {
+    if (arg1 == "setup") {
+      if (arg2 == "") { termPrintln("Использование: wifi setup <ssid> <pass>"); return; }
+      File f = LittleFS.open("/bin/wifi.cfg", "w");
+      if (f) { f.println(arg2); f.println(arg3); f.close(); }
+      connectWiFi(arg2, arg3);
+    }
+    else if (arg1 == "on")   serviceWifiOn();
+    else if (arg1 == "off")  serviceWifiOff();
+    else if (arg1 == "scan") scanWiFiNetworks();
+    else termPrintln("Использование: wifi setup <ssid> <pass> | on | off | scan");
+  }
+  else if (cmd == "cd") {
+    String t = resolvePath(arg1); File d = activeFS->open(t);
+    if (d && d.isDirectory()) { currentDir = t; d.close(); }
+    else termPrintln("[Ошибка] Папка не найдена.");
+  }
+  else if (cmd == "ls") { listDirectory(arg1 == "" ? currentDir : resolvePath(arg1)); }
+  else if (cmd == "mkdir") {
+    if (arg1 != "" && activeFS->mkdir(resolvePath(arg1))) termPrintln("[OK] Папка создана.");
+    else termPrintln("[Ошибка] Не удалось создать папку.");
+  }
+  else if (cmd == "rmdir") {
+    if (arg1 == "") { termPrintln("Укажите имя папки."); return; }
+    String t = resolvePath(arg1);
+    if (t != currentDir && activeFS->rmdir(t)) termPrintln("[OK] Папка удалена.");
+    else termPrintln("[Ошибка] Папка не пуста или не найдена.");
+  }
+  else if (cmd == "write") {
+    if (arg1 == "") { termPrintln("Укажите имя файла."); return; }
+    currentEditFile = resolvePath(arg1); editorContent = ""; editorMode = true;
+    termPrintln("--- Запись в " + currentEditFile + " (EOF с новой строки — сохранить) ---");
+  }
+  else if (cmd == "cat") {
+    if (arg1 == "") return;
+    String p = resolvePath(arg1);
+    if (activeFS->exists(p)) {
+      File f = activeFS->open(p, "r");
+      termPrintln("\n--- " + p + " ---");
+      while (f.available()) Serial.write(f.read());
+      termPrintln("\n-------------------");
+      f.close();
+    } else termPrintln("Файл не найден.");
+  }
+  else if (cmd == "run") {
+    if (arg1 == "") return;
+    String p = resolvePath(arg1);
+    File f = activeFS->open(p, "r");
+    if (f && !f.isDirectory()) {
+      String c = f.readString(); f.close();
+      runMiniC(c);
+    } else {
+      if (f) f.close();
+      termPrintln("Файл не найден.");
+    }
+  }
+  else if (cmd == "rm") {
+    if (arg1 == "") return;
+    String p = resolvePath(arg1);
+    termPrintln(activeFS->remove(p) ? "[OK] Удалено." : "[Ошибка] Не удалось удалить.");
+  }
+  else termPrintln("Неизвестная команда: '" + cmd + "'. Введите help.");
+}
+
+// =========================================================================
+// 5. SETUP / LOOP
+// =========================================================================
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+#if CONFIG_IDF_TARGET_ESP32
+  esp_bt_controller_mem_release(ESP_BT_MODE_BTDM);  // Освобождаем Bluetooth RAM
+#endif
+
+  termPrintln("\n==========================================");
+  termPrintln("   ESP32 Field Terminal OS — Classic Lite ");
+  termPrintln("   [LittleFS + Mini-C Interpreter + WiFi] ");
+  termPrintln("==========================================");
+
+  LittleFS.begin(true);
+  activeFS = &LittleFS;
+  if (!LittleFS.exists("/bin"))    LittleFS.mkdir("/bin");
+  if (!LittleFS.exists("/user"))   LittleFS.mkdir("/user");
+  if (!LittleFS.exists("/user/c")) LittleFS.mkdir("/user/c");
+
+  // Демонстрационный скрипт при первом запуске
+  if (!LittleFS.exists("/user/c/demo.c")) {
+    File f = LittleFS.open("/user/c/demo.c", "w");
+    if (f) {
+      f.println("int main()");
+      f.println("{");
+      f.println("  int a = 10;");
+      f.println("  int b = 25;");
+      f.println("  print(\"Сумма a + b равна:\");");
+      f.println("  print(a + b);");
+      f.println("}");
+      f.close();
+    }
+  }
+
+  termPrintln("[OK] Свободная RAM: " + String(ESP.getFreeHeap() / 1024) + " КБ");
+  termPrintln("Введите 'help' для списка команд.\n");
+  termPrint("root@esp32:" + currentDir + "# ");
+}
+
+void loop() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (inputBuffer.length() > 0 || editorMode) {
+        termPrintln();
+        if (editorMode) {
+          if (inputBuffer == "EOF") {
+            File f = activeFS->open(currentEditFile, "w");
+            if (f) { f.print(editorContent); f.close(); termPrintln("[OK] Сохранено."); }
+            else   termPrintln("[ERR] Ошибка записи.");
+            editorMode = false; editorContent = "";
+            termPrint("root@esp32:" + currentDir + "# ");
+          } else editorContent += inputBuffer + "\n";
+        } else {
+          executeCommand(inputBuffer);
+          if (!editorMode) termPrint("root@esp32:" + currentDir + "# ");
+        }
+        inputBuffer = "";
+      }
+    }
+    else if (c == '\b' || c == 127) {
+      if (inputBuffer.length() > 0) {
+        inputBuffer.remove(inputBuffer.length() - 1);
+        Serial.print("\b \b");
+      }
+    }
+    else {
+      inputBuffer += c;
+      Serial.print(c);
+    }
+  }
+  delay(5);
+}
