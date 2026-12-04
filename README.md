@@ -1,11 +1,9 @@
 # ESP32-S3-Field-Terminal-OS
-Code for experiments with ESP32. A UNIX-like system without a graphical interface.
+Code for experiments with ESP32-S3 . A UNIX-like system without a graphical interface.
 
 Автономная UNIX-подобная операционная система и командная оболочка (Shell) для микроконтроллера **Seeed Studio XIAO ESP32-S3 Sense** с выводом консоли на миниатюрный OLED-дисплей **0.96" (JMD0.96D-1 / SSD1306)**, системой авторизации, интерпретатором языка C и обновлением прошивки по воздуху (OTA) и с microSD.
 
 > **Важно (Hardware Target):** Данная сборка прошивки настроена и протестирована строго под связку **Seeed Studio XIAO ESP32-S3 Sense** и I2C OLED-экран **128×64 на контроллере SSD1306 (0x3C)**.
-
----
 
 ## Возможности системы
 
@@ -18,8 +16,6 @@ Code for experiments with ESP32. A UNIX-like system without a graphical interfac
   * Локальное обновление с microSD при загрузке или по команде `ota sd` (из файла `/update.bin`).
   * Беспроводное обновление по Wi-Fi с домашнего сервера (`ota server`).
 
----
-
 ## Схема подключения (XIAO ESP32-S3 Sense)
 
 | Периферия | Контакт модуля | Пин на XIAO S3 | GPIO |
@@ -28,8 +24,6 @@ Code for experiments with ESP32. A UNIX-like system without a graphical interfac
 | **OLED JMD0.96D-1** | `SDA` | `D4` | `GPIO 5` |
 | **OLED JMD0.96D-1** | `SCL` | `D5` | `GPIO 6` |
 | **microSD (плата Sense)** | `CS` / `SCK` / `MISO` / `MOSI` | Штатный разъём B2B | `21 / 7 / 8 / 9` |
-
----
 
 ## Настройки Arduino IDE перед прошивкой
 
@@ -41,8 +35,6 @@ Code for experiments with ESP32. A UNIX-like system without a graphical interfac
    * **CPU Frequency:** `80MHz (WiFi)` *(оптимальный тепловой режим)*
    * **Partition Scheme:** `Default 8MB with spiffs`
 
----
-
 ## Быстрый старт и основные команды
 
 * **Вход по умолчанию:** логин `root`, пароль `1234` (сразу смените командой `passwd <новый_пароль>`).
@@ -52,7 +44,6 @@ Code for experiments with ESP32. A UNIX-like system without a graphical interfac
 * **Сеть и сервер:** `wifi setup <ssid> <pass>`, `wifi on`, `wifi off`, `srv setup <IP:порт>`, `push <файл>`, `pull <файл>`, `ai <вопрос>`
 * **Обновление ядра:** `sd mount`, `ota sd`, `ota server`
 
----
 
 ## Структура репозитория
 
@@ -60,5 +51,7 @@ Code for experiments with ESP32. A UNIX-like system without a graphical interfac
 * `/server/` — Python-сервер для хранения файлов, OTA-обновлений и проксирования запросов к ИИ.
 
 ## Авторство (Credits)
-* **Архитектура, аппаратная сборка и тестирование:** [Твоё имя / никнейм]
+* **Архитектура, аппаратная сборка и тестирование:** TheYarEffect
 * **Разработка и рефакторинг кода:** при участии ИИ-ассистентов (Gemini & DeepSeek).
+
+**P.S. SD-карта у меня не функционировала должным образом**
